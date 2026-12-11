@@ -17,6 +17,8 @@ from router_bit_reduce.cutter_rank_reduce.models import (
 from router_bit_reduce.cutter_rank_reduce.service import CutterRankReduceService
 from router_bit_reduce.flute_feed_norm.models import FeedNormConfig, SpeciesFeedStats
 from router_bit_reduce.flute_feed_norm.service import FluteFeedNormService
+from router_bit_reduce.mixed_batch_packing.models import StratumPackingPolicy
+from router_bit_reduce.mixed_batch_packing.service import MixedBatchPackingService
 from router_bit_reduce.tearout_risk_gate.models import TearoutGateConfig
 from router_bit_reduce.tearout_risk_gate.service import TearoutRiskGateService
 from router_bit_reduce.timber_spec_ingest.models import (
@@ -29,6 +31,7 @@ from .models import (
     BenchmarkResult,
     ModeComparison,
     ParityProbeReport,
+    StratumParityReport,
     SyntheticBatchSpec,
 )
 
@@ -42,6 +45,11 @@ CUTTER_PROFILES: Tuple[Tuple[str, int, float], ...] = (
     ("flush_trim_3flute", 3, 28.0),
 )
 SHARDS: Tuple[str, ...] = ("cnc-north-a", "cnc-north-b", "cnc-south-a", "cnc-south-b")
+# Canonical board thickness (mm) and moisture (%) bands for stratified mixed
+# batches. Thickness tiers align with IngestBatchPolicy.thickness_tier_edges_mm
+# (edges 15/22/30) and the kiln-dry cutoff (18%).
+THICKNESS_BANDS_MM: Tuple[float, ...] = (12.0, 18.0, 26.0, 34.0)
+MOISTURE_BANDS_PCT: Tuple[float, ...] = (10.0, 22.0)
 
 
 class CutterParityProbeService:
@@ -64,6 +72,18 @@ class CutterParityProbeService:
             raw_score = round(rng.uniform(0.45, 4.85), 6)
             if spec.extreme_score_spike and idx % 11 == 0:
                 raw_score = 950.0 if (idx % 2 == 0) else -950.0
+            if spec.stratified_boards:
+                thickness = THICKNESS_BANDS_MM[idx % len(THICKNESS_BANDS_MM)]
+                moisture = MOISTURE_BANDS_PCT[(idx // len(THICKNESS_BANDS_MM)) % len(MOISTURE_BANDS_PCT)]
+                # Thick/wet boards run at lower RPM and heavier chipload, which
+                # is exactly the regime where pooled (v1) z-scores skew the
+                # thick-board preferred cutter ranking.
+                thickness_factor = 0.82 if thickness >= 30.0 else (0.92 if thickness >= 22.0 else 1.0)
+                moisture_factor = 0.95 if moisture > 18.0 else 1.0
+                rpm = round(rpm * thickness_factor * moisture_factor, 4)
+                feed = round(feed * (2.0 - thickness_factor * moisture_factor), 4)
+            else:
+                thickness, moisture = 0.0, 0.0
             event_ts = spec.watermark_ts - ((spec.item_count - idx) * 3)
             if spec.include_future and idx % 13 == 12:
                 event_ts = spec.watermark_ts + 90 + idx
@@ -73,6 +93,7 @@ class CutterParityProbeService:
                     event_ts, density, rpm, feed, flutes, helix, raw_score,
                     bool(spec.include_masked and idx % 17 == 5),
                     bool(spec.include_masked and idx % 19 == 7),
+                    thickness, moisture,
                 )
             )
         return records
@@ -218,6 +239,87 @@ class CutterParityProbeService:
         l_state = reduce_svc.reduce_shard(norm_svc.normalize(late_ing.items, shared).features, "late")
         combined = reduce_svc.merge_shards([b_state, l_state], "combined")
         return reduce_svc.retract_shard(combined, l_state, "retracted").state_digest == b_state.state_digest
+
+    def verify_stratified_parity(
+        self,
+        records: Sequence[CutterCandidateRecord],
+        rule_version: int = 1,
+        watermark_ts: int = 1700001000,
+        tolerance: float = 1e-12,
+    ) -> StratumParityReport:
+        """Verify each thickness/moisture stratum matches its standalone batch.
+
+        Two pipelines are compared per stratum:
+
+        * **mixed (v2)**: the whole mixed batch is packed into strata and each
+          stratum's normalization moments are computed only from its own boards;
+        * **standalone**: the stratum's boards are filtered out and processed as
+          an independent whole batch from scratch.
+
+        Dull/empty-pocket rows stay masked in both paths and contribute zero.
+        """
+        ingest_svc = TimberSpecIngestService(IngestBatchPolicy(rule_version, watermark_ts))
+        norm_svc = FluteFeedNormService(FeedNormConfig(rule_version))
+        packer = MixedBatchPackingService(StratumPackingPolicy(rule_version))
+        reduce_svc = CutterRankReduceService(RankWeightVector(rule_version))
+
+        ingested = ingest_svc.ingest(records)
+        packing = packer.pack(
+            ingested.items, norm_svc, stratum_index=ingested.stratum_index
+        )
+
+        # Mixed-batch v2 ranking: per-stratum stats, per-stratum reduction.
+        mixed_rankings: Dict[str, RankReductionResult] = {}
+        for pack in packing.packs:
+            stats = packing.stratum_stats[pack.stratum_key]
+            features = norm_svc.normalize(pack.items, shared_stats=stats).features
+            state = reduce_svc.reduce_shard(features, f"mixed-{pack.stratum_key}")
+            mixed_rankings[pack.stratum_key] = reduce_svc.finalize_ranking(state)
+
+        results: Dict[str, Tuple[bool, bool, float]] = {}
+        all_passed = True
+        for stratum_key in packing.stratum_keys:
+            standalone_items = [
+                it for it in ingested.items
+                if ingested.stratum_index.stratum_key(it.candidate_id) == stratum_key
+            ]
+            standalone_stats = norm_svc.compute_species_stats(standalone_items)
+            standalone_features = norm_svc.normalize(
+                standalone_items, shared_stats=standalone_stats
+            ).features
+            standalone_state = reduce_svc.reduce_shard(
+                standalone_features, f"standalone-{stratum_key}"
+            )
+            standalone_ranking = reduce_svc.finalize_ranking(standalone_state)
+
+            mixed_ranking = mixed_rankings[stratum_key]
+            order_ok = self._ranking_order(mixed_ranking) == self._ranking_order(standalone_ranking)
+            digest_ok = mixed_ranking.ranking_digest == standalone_ranking.ranking_digest
+            max_delta = max(
+                (
+                    abs(a.mean_composite_score - b.mean_composite_score)
+                    for a, b in zip(mixed_ranking.ranked_entries, standalone_ranking.ranked_entries)
+                ),
+                default=0.0,
+            )
+            passed = order_ok and digest_ok and max_delta <= tolerance
+            all_passed = all_passed and passed
+            results[stratum_key] = (order_ok and digest_ok, digest_ok, max_delta)
+
+        return StratumParityReport(
+            rule_version=rule_version,
+            tolerance=tolerance,
+            all_passed=all_passed,
+            stratum_keys=packing.stratum_keys,
+            stratum_results=dict(sorted(results.items())),
+        )
+
+    @staticmethod
+    def _ranking_order(ranking: RankReductionResult) -> Tuple[Tuple[str, str, int], ...]:
+        return tuple(
+            (entry.species_code, entry.cutter_profile, entry.rank_position)
+            for entry in ranking.ranked_entries
+        )
 
     def run_memory_benchmark(
         self, item_count: int = 600, batches: int = 10, rule_version: int = 1

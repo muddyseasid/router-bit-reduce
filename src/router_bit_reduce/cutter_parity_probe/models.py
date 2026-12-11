@@ -17,6 +17,22 @@ class SyntheticBatchSpec:
     include_future: bool = True
     high_baseline_rpm: float = 0.0
     extreme_score_spike: bool = False
+    # When enabled, boards cycle across the canonical thickness/moisture strata
+    # so mixed-batch stratum-aware (v2) parity can be exercised.
+    stratified_boards: bool = False
+
+
+@dataclass(frozen=True)
+class StratumParityReport:
+    """Per-stratum equivalence between mixed-batch canary and standalone runs."""
+
+    rule_version: int
+    tolerance: float
+    all_passed: bool
+    stratum_keys: Tuple[str, ...]
+    # stratum_key -> (order_exact, digest_exact, max_score_delta)
+    stratum_results: Dict[str, Tuple[bool, bool, float]] = field(default_factory=dict)
+    live_leaderboard_unchanged: bool = False
 
 
 @dataclass(frozen=True)

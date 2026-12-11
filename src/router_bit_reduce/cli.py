@@ -96,6 +96,71 @@ def run_fault_replay_command(items: int = 48) -> Dict[str, object]:
         engine.close()
 
 
+def run_canary_verify_command(items: int = 96) -> Dict[str, object]:
+    """Exercise the full v2 canary lifecycle: parity, isolation, release, rollback."""
+    from router_bit_reduce.cutter_parity_probe.service import CutterParityProbeService
+    from router_bit_reduce.cutter_parity_probe.models import SyntheticBatchSpec
+
+    probe = CutterParityProbeService()
+    engine = RouterBitAlignmentEngine(db_path=":memory:")
+    try:
+        wm = engine.active_rule.watermark_ts
+        stratified_report = probe.verify_stratified_parity(
+            probe.generate_synthetic_batch(
+                SyntheticBatchSpec(items, 9922, wm, stratified_boards=True, include_future=False)
+            ),
+            rule_version=2, watermark_ts=wm,
+        )
+
+        reference_engine = RouterBitAlignmentEngine(db_path=":memory:")
+        engine.enable_canary()
+        live_identical = True
+        for idx, seed in enumerate((5101, 5102, 5103)):
+            records = probe.generate_synthetic_batch(
+                SyntheticBatchSpec(max(16, items // 2), seed, wm,
+                                   stratified_boards=True, include_future=False)
+            )
+            ref_digest = reference_engine.submit_match_batch(f"b{idx}", records)["ranking_digest"]
+            canary_digest = engine.submit_match_batch(f"b{idx}", records)["ranking_digest"]
+            live_identical &= ref_digest == canary_digest
+        reference_engine.close()
+
+        parity_records = engine.collect_canary_reference_records()
+        decision = engine.evaluate_canary_release(parity_records)
+        pre_digest = engine.get_state_summary()["ranking_digest"]
+        promotion = engine.promote_canary(
+            ToolingRuleSpec(2, "hardwood-stratum-v2", wm + 500),
+            expected_active_version=1, parity_records=parity_records,
+        )
+        rollback = engine.rollback_after_promotion(
+            target_version=1, expected_active_version=2
+        ) if promotion["promoted"] else {"exact_original_leaderboard_restored": False}
+        return {
+            "command": "canary-verify",
+            "stratum_parity_all_passed": stratified_report.all_passed,
+            "strata_verified": list(stratified_report.stratum_keys),
+            "live_leaderboard_unchanged_during_trial": live_identical,
+            "release_decision": decision.decision,
+            "release_releasable_strata": list(decision.releasable_strata),
+            "release_blocked_strata": list(decision.blocked_strata),
+            "release_parity_passed": decision.parity_passed,
+            "promoted": bool(promotion["promoted"]),
+            "rollback_exact_original_restored": bool(
+                rollback["exact_original_leaderboard_restored"]
+            ),
+            "pre_promotion_digest_restored": rollback.get("ranking_digest") == pre_digest,
+            "all_canary_checks_passed": bool(
+                stratified_report.all_passed
+                and live_identical
+                and decision.parity_passed
+                and promotion["promoted"]
+                and rollback["exact_original_leaderboard_restored"]
+            ),
+        }
+    finally:
+        engine.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="router_bit_reduce",
@@ -110,6 +175,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--batches", type=int, default=8)
     p_fault = sub.add_parser("fault-replay", aliases=["fuzz"], help="Verify parity and fault recovery")
     p_fault.add_argument("--items", type=int, default=48)
+    p_canary = sub.add_parser(
+        "canary-verify", help="Verify stratum canary parity, isolation, release and rollback"
+    )
+    p_canary.add_argument("--items", type=int, default=96)
     p_serve = sub.add_parser("serve", help="Run stdlib ThreadingHTTPServer API")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8000)
@@ -129,6 +198,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         output = run_fault_replay_command(args.items)
         print(json.dumps(output, indent=2, sort_keys=True))
         return 0 if output["all_faults_passed"] else 1
+    if args.subcommand == "canary-verify":
+        output = run_canary_verify_command(args.items)
+        print(json.dumps(output, indent=2, sort_keys=True))
+        return 0 if output["all_canary_checks_passed"] else 1
     if args.subcommand == "serve":
         engine = RouterBitAlignmentEngine(db_path=args.db_path)
         server = create_http_server(engine, host=args.host, port=args.port)

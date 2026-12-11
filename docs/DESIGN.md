@@ -49,10 +49,41 @@ timber_spec_ingest
 
 所有在线状态仅按 `(木种, 刃型)` 维度的固定大小累加器与定长滚动窗口（`deque(maxlen=N)`）保存，不缓存平方级两两候选对历史矩阵，确保流式处理的峰值内存呈 `O(N)` 线性可控。
 
-## 4. 第二阶段演进扩展点
+## 4. 第二阶段演进：混合分层、影子车道与放行仲裁（已落地）
 
-为便于后续产线能力演进，当前架构在保持 v1 契约稳定前提下预留了三个清晰的扩展挂钩：
+第二阶段在保持 v1 七模块 DAG 与数值不变量的前提下，新增三个领域子包并在编排引擎上挂接可选影子车道，解决“厚薄/干湿混批导致厚板首选刀型被池化归一化排反”的产线缺陷。
 
-1. **动态混合微批打包对齐（Mixed Dynamic Micro-Batch Packing）**：在 `timber_spec_ingest.service` 与 `flute_feed_norm.service` 之间可插入按板材厚度与含水率分箱的动态打包器，通过复用现有 `merge_species_stats` 与 `merge_shards` 接口保证变长打包后的数值等价。
-2. **双版本影子回滚隔离（Canary Dual-Version Shadow Rollback）**：可在 `engine.py` 与 `tooling_snap_wal` 之间挂接双版本影子执行器，将主规则与灰度规则分别隔离在独立 `rule_version` 命名空间与快照序列下，支持零污染对比和一键切流。
-3. **自适应离群分片降权与增量对账快照（Adaptive Outlier Shard Downweighting）**：在 `tearout_risk_gate` 与 `cutter_rank_reduce` 之间可扩展按机床分片健康度动态衰减的置信系数，并在 `chipload_snapshots` 中附加增量对账摘要以支持跨班次审计。
+### 4.1 混合微批动态打包（`mixed_batch_packing`）
+
+打包器插入在 `timber_spec_ingest` 与 `flute_feed_norm` 之间，按板材厚度档（默认 `15/22/30mm` 四档）× 干湿档（默认 `18%` 阈值的 `dry/wet`）把候选确定性分区为 8 个 stratum。分层标签不放在高频 `NormalizedIngestItem` 上，而由 `StratumIndex` side-car 以驻留字符串承载：纯 v1 负载（厚度/含水率全为 0）不构建 side-car，因此 v1 峰值内存与 canonical digest 完全不变。每个 stratum 复用既有 `compute_species_stats` / `merge_species_stats`，分层矩统计与该档独立整批比特一致。
+
+### 4.2 双版本影子执行（`canary_shadow`）
+
+`CanaryShadowService` 拥有独立的 ingest/norm/reduce/grad/gate 服务实例与独立 SQLite WAL（`:memory:` 或独立 db 文件），影子规则版本（默认 9001）与在产规则命名空间隔离，任何影子对象都无法写在产累加器、权重、门控历史或快照。车道为每个 stratum 维护：
+
+- 有界条目缓冲（总量 O(N)，不缓存两两候选矩阵）；
+- 可结合的平移中心矩 `merge_species_stats` 累积量；
+- 固定基线 `RankWeightVector`（梯度仅累积与换版清空，不施加到影子权重）。
+
+每批用累积矩对该 stratum 全量重算排名，使任意微批/乱序/分片到达下的 `ranking_digest` 等于该档独立整批结果，分层维度复现五态等价。影子 commit 以 `canary::<commit_key>` 幂等注册，重放在任何状态变更前短路，杜绝重复计数。
+
+### 4.3 放行仲裁（`canary_release_gate`）
+
+门控是覆盖度与对拍证据的纯函数，裁决两种失败模式的张力：等齐所有 stratum 会拖延急单，提前出榜会漏配刀型。
+
+- 覆盖度：每个 `(stratum, species)` 桶至少 `min_profiles_per_bucket` 个不同在产刀型、每 stratum 至少 `min_active_per_stratum` 个有效样本，否则记 `insufficient_distinct_profiles` / `below_min_active_samples` 并持榜；
+- 对拍：影子名次顺序与独立整批须完全一致，分值差不超过 `score_parity_tolerance`（默认 `1e-12`）；
+- 裁决：全部门控满足 `RELEASE_ALL`，部分满足 `PARTIAL_RELEASE`（就绪档先放行、缺口档持榜并给出理由），无就绪档 `HOLD_ALL`；未提供独立整批参考时显式标注“无对拍证据”，禁止把覆盖度冒充等价性。
+
+### 4.4 切换与无损回滚
+
+`promote_canary` 在非 `force` 时被 `HOLD_ALL` 拦截；放行后经既有 `publish_rule_version` 的 `BEGIN IMMEDIATE` 乐观锁切换，并在切换前固化在产 `ranking_digest`。`rollback_after_promotion` 复用 v1 WAL 快照恢复，回滚后断言榜单 digest 与切换前严格相等，实现“并发切换工艺后回滚须复现原榜单”。
+
+### 4.5 性能边界
+
+- 在产路径：canary 关闭时零额外分配；启用时仅多一次 side-car 字典写入与旁路调用，实测在产提交 P95 时延钩子开销约 3%，v1 基准峰值内存基本不变（约 +2%、绝对差约 4KB）。
+- 影子路径：状态仅按 stratum × species × profile 的定长累加器与有界条目缓冲保存，tracemalloc 峰值随总条目数 O(N) 线性变化（bytes/item 随 N 增大而下降），不引入平方级两两矩阵。
+
+### 4.6 后续可选扩展
+
+- **自适应离群分片降权与增量对账快照**：在 `tearout_risk_gate` 与 `cutter_rank_reduce` 之间扩展按机床分片健康度动态衰减的置信系数，并在 `chipload_snapshots` 附加增量对账摘要以支持跨班次审计。

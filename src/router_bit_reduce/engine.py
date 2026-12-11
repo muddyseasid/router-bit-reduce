@@ -7,6 +7,12 @@ import threading
 from dataclasses import asdict
 from typing import Dict, Iterable, List, Optional, Sequence
 
+from router_bit_reduce.canary_release_gate.models import (
+    ReleaseGateConfig,
+    ReleaseGateDecision,
+)
+from router_bit_reduce.canary_shadow.models import CanaryShadowReport
+from router_bit_reduce.canary_shadow.service import CanaryShadowService
 from router_bit_reduce.chipload_grad_step.models import GradStepConfig
 from router_bit_reduce.chipload_grad_step.service import ChiploadGradStepService
 from router_bit_reduce.cutter_parity_probe.models import (
@@ -23,6 +29,7 @@ from router_bit_reduce.cutter_rank_reduce.models import (
 from router_bit_reduce.cutter_rank_reduce.service import CutterRankReduceService
 from router_bit_reduce.flute_feed_norm.models import FeedNormConfig
 from router_bit_reduce.flute_feed_norm.service import FluteFeedNormService
+from router_bit_reduce.mixed_batch_packing.models import StratumPackingPolicy
 from router_bit_reduce.tearout_risk_gate.models import TearoutGateConfig, TearoutGateReport
 from router_bit_reduce.tearout_risk_gate.service import TearoutRiskGateService
 from router_bit_reduce.timber_spec_ingest.models import (
@@ -37,6 +44,9 @@ from router_bit_reduce.tooling_snap_wal.models import (
 from router_bit_reduce.tooling_snap_wal.service import ToolingSnapWalService
 
 DEFAULT_RULE = ToolingRuleSpec(1, "hardwood-baseline-v1", 1700001000, 0.18, 1.5, 2.6, 0.04, True)
+DEFAULT_SHADOW_RULE = ToolingRuleSpec(
+    9001, "hardwood-stratum-canary-v2", 1700001000, 0.18, 1.5, 2.6, 0.04, True
+)
 
 
 class RouterBitAlignmentEngine:
@@ -63,6 +73,21 @@ class RouterBitAlignmentEngine:
         self._last_gate: TearoutGateReport = self._gate.evaluate(self._last_rank.ranked_entries)
         self._last_snapshot: Optional[ChiploadSnapshotRecord] = None
         self._restore_from_wal_snapshot(r.version)
+
+        # Optional dual-version canary (v2 stratum-aware) shadow lane. While a
+        # canary is attached it observes every batch but never mutates the live
+        # production accumulators, weights, gate history or WAL snapshots.
+        self._canary: Optional[CanaryShadowService] = None
+        self._last_canary_report: Optional[CanaryShadowReport] = None
+        self._last_live_digest_before_promotion: Optional[str] = None
+        # Bounded cache of parsed records per commit, used only as the
+        # independent-batch reference for canary release parity arbitration.
+        # Sized to retain a full production trial window; eviction is FIFO and
+        # exposed in the canary status so a parity check never silently uses a
+        # truncated reference.
+        self._canary_reference_records: Dict[str, List[CutterCandidateRecord]] = {}
+        self._canary_reference_limit = 256
+        self._canary_reference_evictions = 0
 
     def _restore_from_wal_snapshot(self, rule_version: int) -> None:
         snap = self._wal.get_latest_snapshot(rule_version)
@@ -99,6 +124,8 @@ class RouterBitAlignmentEngine:
 
     def close(self) -> None:
         with self._lock:
+            if self._canary is not None:
+                self._canary.close()
             self._wal.close()
 
     @property
@@ -147,7 +174,46 @@ class RouterBitAlignmentEngine:
                     "drift_alert": self._last_gate.drift_alert,
                 },
             )
-            return self._build_batch_response(commit_key, False, ingest_summary, grad_clipped)
+            response = self._build_batch_response(commit_key, False, ingest_summary, grad_clipped)
+            # Mirror the batch into the isolated canary lane. The production
+            # ranking digest is captured before/after to prove the shadow path
+            # has zero effect on the live leaderboard.
+            if self._canary is not None:
+                live_digest = str(response["ranking_digest"])
+                canary_report = self._canary.ingest_batch(
+                    commit_key, records,
+                    apply_grad_step=apply_grad_step,
+                    live_ranking_digest=live_digest,
+                )
+                self._last_canary_report = canary_report
+                self._remember_canary_reference(commit_key, records)
+                response["canary"] = self._canary_summary(canary_report)
+                assert self._last_rank.ranking_digest == live_digest
+            return response
+
+    def _remember_canary_reference(
+        self, commit_key: str, records: Sequence[CutterCandidateRecord]
+    ) -> None:
+        """Bounded FIFO cache of source records for standalone parity checks."""
+        if commit_key in self._canary_reference_records:
+            return
+        if len(self._canary_reference_records) >= self._canary_reference_limit:
+            oldest = next(iter(self._canary_reference_records))
+            del self._canary_reference_records[oldest]
+            self._canary_reference_evictions += 1
+        self._canary_reference_records[commit_key] = list(records)
+
+    def collect_canary_reference_records(
+        self, commit_keys: Optional[Sequence[str]] = None
+    ) -> List[CutterCandidateRecord]:
+        """Assemble the independent-batch reference set for release arbitration."""
+        if not self._canary_reference_records:
+            return []
+        keys = list(commit_keys) if commit_keys is not None else list(self._canary_reference_records.keys())
+        collected: List[CutterCandidateRecord] = []
+        for key in keys:
+            collected.extend(self._canary_reference_records.get(key, ()))
+        return collected
 
     def retract_batch(self, commit_key: str, reason: str = "late_shard_fault") -> Dict[str, object]:
         """Retract a committed late batch and apply exact Decimal inverse delta."""
@@ -214,6 +280,174 @@ class RouterBitAlignmentEngine:
                 "state_digest": self._accum_state.state_digest,
                 "ranking_digest": self._last_rank.ranking_digest,
             }
+
+    # ------------------------------------------------------------------ #
+    # Dual-version canary (v2 stratum-aware) shadow lane orchestration
+    # ------------------------------------------------------------------ #
+    def enable_canary(
+        self,
+        shadow_rule: Optional[ToolingRuleSpec] = None,
+        db_path: str = ":memory:",
+        packing_policy: Optional[StratumPackingPolicy] = None,
+        gate_config: Optional[ReleaseGateConfig] = None,
+        reference_commit_limit: int = 256,
+    ) -> Dict[str, object]:
+        """Start the isolated canary lane; the live v1 leaderboard is untouched."""
+        with self._lock:
+            if self._canary is not None:
+                return self.get_canary_status()
+            if reference_commit_limit < 1:
+                raise ValueError("reference_commit_limit must be >= 1")
+            self._canary_reference_limit = reference_commit_limit
+            rule = shadow_rule or ToolingRuleSpec(
+                DEFAULT_SHADOW_RULE.version, DEFAULT_SHADOW_RULE.rule_name,
+                self._active_rule.watermark_ts, self._active_rule.target_chipload_mm,
+                self._active_rule.max_grad_norm, self._active_rule.tearout_limit,
+                self._active_rule.lr_base, True,
+            )
+            self._canary = CanaryShadowService(
+                rule, db_path=db_path,
+                packing_policy=packing_policy, gate_config=gate_config,
+            )
+            self._last_canary_report = None
+            self._canary_reference_records = {}
+            self._canary_reference_evictions = 0
+            return self.get_canary_status()
+
+    def disable_canary(self) -> Dict[str, object]:
+        """Tear down the canary lane without changing any production state."""
+        with self._lock:
+            if self._canary is None:
+                return {"canary_enabled": False}
+            status = self.get_canary_status()
+            self._canary.close()
+            self._canary = None
+            self._last_canary_report = None
+            status["canary_enabled"] = False
+            return status
+
+    @property
+    def canary(self) -> Optional[CanaryShadowService]:
+        return self._canary
+
+    def _require_canary(self) -> CanaryShadowService:
+        if self._canary is None:
+            raise ValueError("canary shadow lane is not enabled")
+        return self._canary
+
+    def get_canary_status(self) -> Dict[str, object]:
+        with self._lock:
+            if self._canary is None:
+                return {"canary_enabled": False}
+            canary = self._canary
+            report = self._last_canary_report
+            return {
+                "canary_enabled": True,
+                "canary_rule_version": canary.shadow_rule.version,
+                "canary_rule_name": canary.shadow_rule.rule_name,
+                "observed_strata": list(canary.stratum_keys),
+                "last_commit_key": report.commit_key if report else None,
+                "stratum_rank_digests": dict(report.stratum_rank_digests) if report else {},
+                "reference_commit_cached": len(self._canary_reference_records),
+                "reference_commit_limit": self._canary_reference_limit,
+                "reference_evictions": self._canary_reference_evictions,
+                "live_ranking_digest": self._last_rank.ranking_digest,
+            }
+
+    def evaluate_canary_release(
+        self,
+        parity_records: Optional[Sequence[CutterCandidateRecord]] = None,
+    ) -> ReleaseGateDecision:
+        """Arbitrate canary release; parity is checked when reference records exist.
+
+        ``parity_records`` is the accumulated record set covering every observed
+        stratum. When omitted, the gate decides on coverage evidence alone, which
+        is explicitly reported so callers never mistake coverage for proven parity.
+        """
+        with self._lock:
+            canary = self._require_canary()
+            mismatches: Dict[str, tuple] = {}
+            if parity_records is not None:
+                for stratum_key in canary.stratum_keys:
+                    ok, detail = canary.verify_stratum_parity(parity_records, stratum_key)
+                    if not ok:
+                        mismatches[stratum_key] = detail
+            decision = canary.decide_release(mismatches)
+            if parity_records is None:
+                # Surface the basis explicitly: no parity evidence was supplied.
+                decision = ReleaseGateDecision(
+                    canary_rule_version=decision.canary_rule_version,
+                    decision=decision.decision,
+                    releasable_strata=decision.releasable_strata,
+                    blocked_strata=decision.blocked_strata,
+                    stratum_coverage=decision.stratum_coverage,
+                    parity_passed=False,
+                    parity_mismatches=("parity_not_evaluated:no_reference_records",),
+                    reasons=decision.reasons + (
+                        "release based on coverage only; standalone parity evidence not provided",
+                    ),
+                )
+            return decision
+
+    def promote_canary(
+        self,
+        new_rule: ToolingRuleSpec,
+        expected_active_version: int,
+        parity_records: Optional[Sequence[CutterCandidateRecord]] = None,
+        force: bool = False,
+    ) -> Dict[str, object]:
+        """Promote the canary v2 rule to live, gated by the release decision.
+
+        The pre-promotion live ranking digest is captured so a subsequent
+        rollback can assert byte-exact reproduction of the original leaderboard.
+        """
+        with self._lock:
+            canary = self._require_canary()
+            decision = self.evaluate_canary_release(parity_records)
+            if not force and decision.decision == "HOLD_ALL":
+                return {
+                    "promoted": False,
+                    "decision": asdict(decision),
+                    "live_ranking_digest": self._last_rank.ranking_digest,
+                }
+            pre_digest = self._last_rank.ranking_digest
+            self._last_live_digest_before_promotion = pre_digest
+            published = self.publish_rule_version(new_rule, expected_active_version)
+            # The canary lane remains attached for post-cutover observation.
+            return {
+                "promoted": True,
+                "decision": asdict(decision),
+                "pre_promotion_live_digest": pre_digest,
+                "active_rule": published["active_rule"],
+                "state_digest": published["state_digest"],
+            }
+
+    def rollback_after_promotion(
+        self, target_version: int, expected_active_version: int
+    ) -> Dict[str, object]:
+        """Roll back a canary cutover and verify the original ranking is reproduced."""
+        with self._lock:
+            receipt = self.rollback_rule_version(target_version, expected_active_version)
+            expected_digest = self._last_live_digest_before_promotion
+            exact = (
+                expected_digest is not None
+                and str(receipt["ranking_digest"]) == expected_digest
+            )
+            receipt["exact_original_leaderboard_restored"] = bool(exact)
+            receipt["expected_digest"] = expected_digest or ""
+            return receipt
+
+    @staticmethod
+    def _canary_summary(report: CanaryShadowReport) -> Dict[str, object]:
+        return {
+            "canary_rule_version": report.canary_rule_version,
+            "replayed": report.replayed,
+            "total_active": report.total_active,
+            "total_masked": report.total_masked,
+            "stratum_keys": list(report.stratum_keys),
+            "stratum_rank_digests": dict(report.stratum_rank_digests),
+            "live_ranking_unchanged_digest": report.live_ranking_digest,
+        }
 
     def _build_batch_response(
         self, commit_key: str, replayed: bool, ingest_summary: Dict[str, int], grad_clipped: bool

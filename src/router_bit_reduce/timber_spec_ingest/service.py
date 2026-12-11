@@ -13,6 +13,7 @@ from .models import (
     IngestBatchResult,
     MaskedRecordAudit,
     NormalizedIngestItem,
+    StratumIndex,
 )
 
 REQUIRED_FIELDS = (
@@ -55,7 +56,29 @@ class TimberSpecIngestService:
             float(payload["raw_rank_score"]),
             bool(payload.get("is_dull_mask", False)),
             bool(payload.get("is_empty_pocket", False)),
+            float(payload.get("board_thickness_mm", 0.0)),
+            float(payload.get("moisture_content_pct", 0.0)),
         )
+
+    def classify_thickness_tier(self, thickness_mm: float) -> str:
+        """Map a board thickness to the canonical thin/medium/thick/heavy tier."""
+        edges = self._policy.thickness_tier_edges_mm
+        if not edges:
+            return "thickness_t0"
+        for idx, edge in enumerate(edges):
+            if thickness_mm <= edge:
+                return f"thickness_t{idx}"
+        return f"thickness_t{len(edges)}"
+
+    def classify_moisture_tier(self, moisture_pct: float) -> str:
+        """Classify a board as kiln-dried or green (wet) by the policy cutoff."""
+        return "dry" if moisture_pct <= self._policy.kiln_dry_moisture_pct else "wet"
+
+    def classify_stratum(self, thickness_mm: float, moisture_pct: float) -> Tuple[str, str, str]:
+        """Return (thickness_tier, moisture_tier, combined_stratum_key)."""
+        t_tier = self.classify_thickness_tier(thickness_mm)
+        m_tier = self.classify_moisture_tier(moisture_pct)
+        return t_tier, m_tier, f"{t_tier}|{m_tier}"
 
     def _evaluate_mask(self, record: CutterCandidateRecord) -> Tuple[bool, str]:
         if record.is_empty_pocket:
@@ -117,10 +140,26 @@ class TimberSpecIngestService:
             normalized: List[NormalizedIngestItem] = []
             audits: List[MaskedRecordAudit] = []
             species_counts: Dict[str, int] = {}
+            stratum_counts: Dict[str, int] = {}
+            thickness_by_id: Dict[str, float] = {}
+            moisture_by_id: Dict[str, float] = {}
+            stratum_by_id: Dict[str, str] = {}
+            interned_strata: Dict[str, str] = {}
             total_input = active_count = masked_count = future_gated_count = 0
 
             for rec in records:
                 total_input += 1
+                # The side-car stratum index is only populated for boards that
+                # actually carry thickness/moisture metadata, so a pure v1
+                # workload (all zeros) allocates no per-item stratum state.
+                has_stratum = rec.board_thickness_mm > 0.0 or rec.moisture_content_pct > 0.0
+                if has_stratum:
+                    _, _, stratum_key = self.classify_stratum(
+                        rec.board_thickness_mm, rec.moisture_content_pct
+                    )
+                    stratum_key = interned_strata.setdefault(stratum_key, stratum_key)
+                else:
+                    stratum_key = ""
                 if rec.event_ts > active_policy.watermark_ts:
                     future_gated_count += 1
                     audits.append(
@@ -132,10 +171,16 @@ class TimberSpecIngestService:
                     continue
 
                 is_active, reason = self._evaluate_mask(rec)
+                if has_stratum:
+                    thickness_by_id[rec.candidate_id] = rec.board_thickness_mm
+                    moisture_by_id[rec.candidate_id] = rec.moisture_content_pct
+                    stratum_by_id[rec.candidate_id] = stratum_key
                 if is_active:
                     active_count += 1
                     chipload = self._compute_chipload(rec.feed_rate_mm_min, rec.spindle_rpm, rec.flute_count)
                     species_counts[rec.species_code] = species_counts.get(rec.species_code, 0) + 1
+                    if has_stratum:
+                        stratum_counts[stratum_key] = stratum_counts.get(stratum_key, 0) + 1
                     normalized.append(
                         NormalizedIngestItem(
                             rec.candidate_id, rec.species_code, rec.cutter_profile, rec.shard_id,
@@ -160,10 +205,19 @@ class TimberSpecIngestService:
             normalized.sort(key=self._canonical_key)
             audits.sort(key=lambda a: (a.species_code, a.event_ts, a.candidate_id, a.reason))
             digest = self._digest_items(active_policy.rule_version, active_policy.watermark_ts, normalized)
+            stratum_index = (
+                StratumIndex(
+                    dict(sorted(thickness_by_id.items())),
+                    dict(sorted(moisture_by_id.items())),
+                    dict(sorted(stratum_by_id.items())),
+                )
+                if stratum_by_id else StratumIndex()
+            )
             return IngestBatchResult(
                 active_policy.rule_version, active_policy.watermark_ts,
                 total_input, active_count, masked_count, future_gated_count,
-                tuple(normalized), tuple(audits), dict(sorted(species_counts.items())), digest,
+                tuple(normalized), tuple(audits), dict(sorted(species_counts.items())),
+                dict(sorted(stratum_counts.items())), stratum_index, digest,
             )
         finally:
             self._policy = original_policy

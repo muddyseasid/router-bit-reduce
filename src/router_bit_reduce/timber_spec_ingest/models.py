@@ -26,6 +26,8 @@ class CutterCandidateRecord:
     raw_rank_score: float
     is_dull_mask: bool = False
     is_empty_pocket: bool = False
+    board_thickness_mm: float = 0.0
+    moisture_content_pct: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -39,11 +41,21 @@ class IngestBatchPolicy:
     min_spindle_rpm: float = 1000.0
     max_flute_count: int = 8
     sentinel_threshold: float = SENTINEL_MISSING
+    # Inclusive upper edges (mm) of the canonical board-thickness tiers.
+    thickness_tier_edges_mm: Tuple[float, ...] = (15.0, 22.0, 30.0)
+    # Boards at or below this moisture percentage are classified kiln-dried.
+    kiln_dry_moisture_pct: float = 18.0
 
 
 @dataclass(frozen=True)
 class NormalizedIngestItem:
-    """Canonicalized candidate item ready for feed normalization and reduction."""
+    """Canonicalized candidate item ready for feed normalization and reduction.
+
+    Thickness/moisture stratum labels are intentionally NOT stored on this
+    high-frequency hot-path object; they live in a compact side-car map
+    (``stratum_index``) so enabling the v2 feature adds zero per-item memory to
+    the production v1 pipeline.
+    """
 
     candidate_id: str
     species_code: str
@@ -74,6 +86,23 @@ class MaskedRecordAudit:
 
 
 @dataclass(frozen=True)
+class StratumIndex:
+    """Compact side-car mapping of candidate id -> thickness/moisture stratum.
+
+    Kept separate from the per-item hot-path objects so the v1 production
+    pipeline's per-record memory footprint is unchanged. A single interned
+    string is shared per stratum key across all members.
+    """
+
+    thickness_by_id: Dict[str, float] = field(default_factory=dict)
+    moisture_by_id: Dict[str, float] = field(default_factory=dict)
+    stratum_by_id: Dict[str, str] = field(default_factory=dict)
+
+    def stratum_key(self, candidate_id: str) -> str:
+        return self.stratum_by_id.get(candidate_id, "")
+
+
+@dataclass(frozen=True)
 class IngestBatchResult:
     """Deterministic output bundle from ingesting a candidate batch."""
 
@@ -86,4 +115,6 @@ class IngestBatchResult:
     items: Tuple[NormalizedIngestItem, ...]
     masked_audits: Tuple[MaskedRecordAudit, ...] = field(default_factory=tuple)
     species_counts: Dict[str, int] = field(default_factory=dict)
+    stratum_counts: Dict[str, int] = field(default_factory=dict)
+    stratum_index: StratumIndex = field(default_factory=StratumIndex)
     canonical_digest: str = ""

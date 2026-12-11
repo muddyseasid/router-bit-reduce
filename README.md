@@ -9,7 +9,7 @@
 项目零第三方依赖，仅使用 Python 3.11 标准库，可直接在本地运行全量单元测试与命令行诊断：
 
 ```bash
-# 运行全部 8 个测试文件（预计 < 0.6s）
+# 运行全部测试文件（预计 < 1s）
 PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 如本地已安装 pytest，也可直接执行
@@ -23,6 +23,9 @@ PYTHONPATH=src python3 -m router_bit_reduce.cli bench --items 400 --batches 8
 
 # 运行五态重排等价、乐观锁冲突、迟到撤回与版本回滚回归验证
 PYTHONPATH=src python3 -m router_bit_reduce.cli fault-replay --items 48
+
+# 运行 v2 厚度/干湿分层等价、影子隔离、放行仲裁与无损回滚端到端验证
+PYTHONPATH=src python3 -m router_bit_reduce.cli canary-verify --items 96
 
 # 启动本地纯标准库 HTTP 服务
 PYTHONPATH=src python3 -m router_bit_reduce.cli serve --host 127.0.0.1 --port 8000
@@ -39,8 +42,11 @@ PYTHONPATH=src python3 -m router_bit_reduce.cli serve --host 127.0.0.1 --port 80
 - `tearout_risk_gate`：逆纹崩茬与烧焦风险监测、极端分值平移防上下溢归一化权重、离群刀型隔离与有界滚动漂移告警。
 - `tooling_snap_wal`：SQLite WAL 规则与快照库（`tooling_rules`、`cutter_commits`、`chipload_snapshots`），支持 `BEGIN IMMEDIATE` 乐观锁、幂等重放与版本回滚。
 - `cutter_parity_probe`：确定性合成工单生成、五态等价对拍验证器与 `tracemalloc` O(N) 内存基准。
+- `mixed_batch_packing`（v2）：按板材厚度档 × 干湿档的确定性动态打包，分层标签走 `StratumIndex` side-car（v1 热路径零增容），分层矩统计与独立整批比特一致。
+- `canary_release_gate`（v2）：影子榜单放行仲裁门，按覆盖度与独立整批对拍证据裁决 `HOLD_ALL` / `PARTIAL_RELEASE` / `RELEASE_ALL` 并逐档说明依据。
+- `canary_shadow`（v2）：双版本影子执行车道，独立规则版本与 WAL 命名空间，流式重算保证各厚档名次与独立整批严格一致；试运行不改在产榜单，切换后可无损回滚复现原榜。
 
-详细设计与第二阶段演进扩展点（动态混合微批打包对齐、双版本影子回滚隔离、自适应离群分片降权）见 `docs/DESIGN.md` 与 `docs/SPEC.md`。
+详细设计与第二阶段演进（动态混合微批打包对齐、双版本影子回滚隔离、自适应离群分片降权）见 `docs/DESIGN.md` 与 `docs/SPEC.md`。
 
 ## HTTP API 端点
 
@@ -52,6 +58,11 @@ PYTHONPATH=src python3 -m router_bit_reduce.cli serve --host 127.0.0.1 --port 80
 - `GET /api/v1/tooling/state`：查询当前活跃规则、权重向量、排序榜单与快照摘要
 - `GET /api/v1/tooling/audit`：查询 WAL 提交记录、快照审计、离群隔离与漂移状态
 - `POST /api/v1/tooling/rollback`：执行版本回滚、新规则发布或迟到批撤回
+- `POST /api/v1/tooling/canary/enable`：启动隔离的 v2 厚度/干湿分层影子车道
+- `GET /api/v1/tooling/canary/status`：查询影子观测 stratum、分层 digest 与在产 digest
+- `POST /api/v1/tooling/canary/release`：放行仲裁（覆盖度 + 独立整批对拍），返回逐档理由
+- `POST /api/v1/tooling/canary/promote`：门控通过后切换新规则，回滚可字节级复现原榜
+- `POST /api/v1/tooling/canary/disable`：拆除影子车道，在产状态不变
 
 ## 容器化部署（可选）
 

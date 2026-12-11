@@ -15,7 +15,7 @@ def _resolve_default_args(raw_args: Sequence[str]) -> list[str]:
     if args:
         return args
     default_cmd = os.environ.get("ROUTER_BIT_DEFAULT_CMD", "demo").strip()
-    if default_cmd in ("demo", "bench", "fault-replay", "fuzz"):
+    if default_cmd in ("demo", "bench", "fault-replay", "fuzz", "canary-verify"):
         return [default_cmd]
     return ["demo"]
 

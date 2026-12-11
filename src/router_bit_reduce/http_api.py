@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Dict, List, Tuple
+from typing import Dict, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from router_bit_reduce.engine import RouterBitAlignmentEngine
@@ -23,6 +24,11 @@ ROUTE_TABLE: Tuple[Dict[str, str], ...] = (
     {"method": "GET", "path": "/api/v1/tooling/state", "summary": "Query active rule, weights, rankings, snapshot"},
     {"method": "GET", "path": "/api/v1/tooling/audit", "summary": "Query WAL commits, snapshots, drift audits"},
     {"method": "POST", "path": "/api/v1/tooling/rollback", "summary": "Roll back/publish rule or retract commit"},
+    {"method": "POST", "path": "/api/v1/tooling/canary/enable", "summary": "Start isolated v2 stratum-aware canary lane"},
+    {"method": "GET", "path": "/api/v1/tooling/canary/status", "summary": "Query canary lane coverage and live digest"},
+    {"method": "POST", "path": "/api/v1/tooling/canary/release", "summary": "Arbitrate canary stratum release decision"},
+    {"method": "POST", "path": "/api/v1/tooling/canary/promote", "summary": "Promote canary rule to live after gate approval"},
+    {"method": "POST", "path": "/api/v1/tooling/canary/disable", "summary": "Tear down canary lane without touching live state"},
 )
 
 
@@ -64,6 +70,16 @@ class ToolingApiRouter:
             return self._handle_matches(body_bytes)
         if upper_method == "POST" and path == "/api/v1/tooling/rollback":
             return self._handle_rollback(body_bytes)
+        if upper_method == "POST" and path == "/api/v1/tooling/canary/enable":
+            return self._handle_canary_enable(body_bytes)
+        if upper_method == "GET" and path == "/api/v1/tooling/canary/status":
+            return HTTPStatus.OK, self._engine.get_canary_status()
+        if upper_method == "POST" and path == "/api/v1/tooling/canary/release":
+            return self._handle_canary_release(body_bytes)
+        if upper_method == "POST" and path == "/api/v1/tooling/canary/promote":
+            return self._handle_canary_promote(body_bytes)
+        if upper_method == "POST" and path == "/api/v1/tooling/canary/disable":
+            return HTTPStatus.OK, self._engine.disable_canary()
         return HTTPStatus.NOT_FOUND, {"error": "route_not_found", "method": upper_method, "path": path}
 
     @staticmethod
@@ -143,6 +159,85 @@ class ToolingApiRouter:
         except KeyError as exc:
             return HTTPStatus.NOT_FOUND, {"error": "not_found", "detail": str(exc)}
         except (ValueError, json.JSONDecodeError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "detail": str(exc)}
+
+
+    def _handle_canary_enable(self, body_bytes: bytes) -> Tuple[int, Dict[str, object]]:
+        """Handle POST /api/v1/tooling/canary/enable."""
+        try:
+            payload = self._parse_json_body(body_bytes)
+            rule_data = payload.get("rule")
+            shadow_rule = None
+            if isinstance(rule_data, dict):
+                shadow_rule = ToolingRuleSpec(
+                    version=int(rule_data["version"]),
+                    rule_name=str(rule_data.get("rule_name", f"canary-v{rule_data['version']}")),
+                    watermark_ts=int(rule_data["watermark_ts"]),
+                    target_chipload_mm=float(rule_data.get("target_chipload_mm", 0.18)),
+                    max_grad_norm=float(rule_data.get("max_grad_norm", 1.5)),
+                    tearout_limit=float(rule_data.get("tearout_limit", 2.6)),
+                    lr_base=float(rule_data.get("lr_base", 0.04)),
+                )
+            db_path = str(payload.get("db_path", ":memory:")) or ":memory:"
+            status = self._engine.enable_canary(shadow_rule=shadow_rule, db_path=db_path)
+            return HTTPStatus.OK, status
+        except (ValueError, KeyError, json.JSONDecodeError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "detail": str(exc)}
+
+    def _handle_canary_release(self, body_bytes: bytes) -> Tuple[int, Dict[str, object]]:
+        """Handle POST /api/v1/tooling/canary/release arbitration."""
+        try:
+            if self._engine.canary is None:
+                return HTTPStatus.BAD_REQUEST, {"error": "canary_disabled", "detail": "enable the canary lane first"}
+            payload = self._parse_json_body(body_bytes)
+            commit_keys = payload.get("commit_keys")
+            if commit_keys is not None and not isinstance(commit_keys, list):
+                raise ValueError("commit_keys must be a list when provided")
+            use_parity = bool(payload.get("evaluate_parity", True))
+            reference = (
+                self._engine.collect_canary_reference_records(commit_keys)
+                if use_parity else None
+            )
+            if use_parity and not reference:
+                return HTTPStatus.BAD_REQUEST, {
+                    "error": "no_parity_reference",
+                    "detail": "no cached canary reference records; submit batches first or pass evaluate_parity=false",
+                }
+            decision = self._engine.evaluate_canary_release(reference)
+            return HTTPStatus.OK, asdict(decision)
+        except (ValueError, KeyError, json.JSONDecodeError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "detail": str(exc)}
+
+    def _handle_canary_promote(self, body_bytes: bytes) -> Tuple[int, Dict[str, object]]:
+        """Handle POST /api/v1/tooling/canary/promote cutover."""
+        try:
+            payload = self._parse_json_body(body_bytes)
+            rule_data = payload.get("rule")
+            if not isinstance(rule_data, dict):
+                raise ValueError("rule object is required for canary promotion")
+            new_rule = ToolingRuleSpec(
+                version=int(rule_data["version"]),
+                rule_name=str(rule_data.get("rule_name", f"rule-v{rule_data['version']}")),
+                watermark_ts=int(rule_data["watermark_ts"]),
+                target_chipload_mm=float(rule_data.get("target_chipload_mm", 0.18)),
+                max_grad_norm=float(rule_data.get("max_grad_norm", 1.5)),
+                tearout_limit=float(rule_data.get("tearout_limit", 2.6)),
+                lr_base=float(rule_data.get("lr_base", 0.04)),
+            )
+            expected = int(payload.get("expected_active_version", self._engine.active_rule.version))
+            force = bool(payload.get("force", False))
+            use_parity = bool(payload.get("evaluate_parity", True))
+            reference = self._engine.collect_canary_reference_records(
+                payload.get("commit_keys")
+            ) if use_parity else None
+            result = self._engine.promote_canary(
+                new_rule, expected, parity_records=reference, force=force
+            )
+            status = HTTPStatus.OK if result.get("promoted") else HTTPStatus.CONFLICT
+            return status, result
+        except VersionConflictError as exc:
+            return HTTPStatus.CONFLICT, {"error": "version_conflict", "detail": str(exc)}
+        except (ValueError, KeyError, json.JSONDecodeError) as exc:
             return HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "detail": str(exc)}
 
 

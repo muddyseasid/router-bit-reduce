@@ -6,6 +6,7 @@ from .models import (
     IngestBatchResult,
     MaskedRecordAudit,
     NormalizedIngestItem,
+    StratumIndex,
 )
 from .service import TimberSpecIngestService
 
@@ -15,5 +16,6 @@ __all__ = [
     "IngestBatchResult",
     "MaskedRecordAudit",
     "NormalizedIngestItem",
+    "StratumIndex",
     "TimberSpecIngestService",
 ]
